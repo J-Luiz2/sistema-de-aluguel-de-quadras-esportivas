@@ -1,352 +1,402 @@
-from datetime import date, datetime, time, timedelta
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel
-import asyncpg
+import os
+from datetime import date, datetime, timedelta, timezone
+
 import bcrypt
 import jwt
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
+
+from database import Base, engine, get_db
+from models import Estabelecimento, Horario, Quadra, RegraHorario, Reserva, Usuario
+from schemas import (
+    EstabelecimentoEntrada, EstabelecimentoSaida,
+    HorarioSaida,
+    QuadraEntrada, QuadraSaida,
+    RegraEntrada, RegraSaida,
+    ReservaEntrada, ReservaSaida,
+    UsuarioEntrada, UsuarioSaida,
+)
+
+# Cria as tabelas no banco (se ainda não existirem) a partir dos models
+Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 
 # Permite que o frontend React (Vite) acesse a API
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_methods=[""],
-    allow_headers=[""],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-CHAVE_SECRETA = "minha-chave-do-quadrafacil-troque-depois"
+CHAVE_SECRETA = os.getenv("CHAVE_SECRETA", "minha-chave-do-quadrafacil-troque-depois")
 oauth2 = OAuth2PasswordBearer(tokenUrl="/login")
 
 
-async def get_db_connection():
-    return await asyncpg.connect(
-        user="postgres",
-        password="admin",
-        database="sistema-de-aluguel-de-quadras-esportivas",
-        host="localhost"
-    )
+# ---------------- FUNÇÕES DE AJUDA ----------------
 
-
-# Lê o token e devolve o id do usuário logado (usado nas rotas protegidas)
-def usuario_logado(token: str = Depends(oauth2)):
+# Lê o token e devolve o usuário logado (usado nas rotas protegidas)
+def usuario_logado(token: str = Depends(oauth2), db: Session = Depends(get_db)) -> Usuario:
     try:
         dados = jwt.decode(token, CHAVE_SECRETA, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Token inválido ou expirado")
-    return int(dados["sub"])
+
+    usuario = db.get(Usuario, int(dados["sub"]))
+    if usuario is None:
+        raise HTTPException(status_code=401, detail="Usuário não existe mais")
+    return usuario
 
 
-# ---------------- MODELOS ----------------
+def exigir_dono(usuario: Usuario):
+    if usuario.tipo_usuario != "dono":
+        raise HTTPException(status_code=403, detail="Só donos de quadra podem fazer isso")
 
-class Usuario(BaseModel):
-    name: str
-    email: str
-    password: str
-    telefone: str
-    tipo_usuario: str 
 
-class Estabelecimento(BaseModel):
-    nome: str
-    descricao: str
-    endereco: str
-    telefone: str
-    status: str = "ativo"
+def buscar_estabelecimento_do_dono(db: Session, id: int, usuario: Usuario) -> Estabelecimento:
+    estab = db.get(Estabelecimento, id)
+    if estab is None:
+        raise HTTPException(status_code=404, detail="Estabelecimento não encontrado")
+    if estab.proprietario_id != usuario.id:
+        raise HTTPException(status_code=403, detail="Esse estabelecimento não é seu")
+    return estab
 
-class Quadra(BaseModel):
-    estabelecimento_id: int
-    nome: str
-    modalidade: str
-    descricao: str
-    capacidade: int
-    preco_base: float
-    status: str = "ativa"
 
-class RegraHorario(BaseModel):
-    dia_semana: int  
-    hora_inicio: time
-    hora_fim: time  
-    duracao_minutos: int
-    intervalo_minutos: int = 0
-    valor: float
+def buscar_quadra_do_dono(db: Session, id: int, usuario: Usuario) -> Quadra:
+    quadra = db.get(Quadra, id)
+    if quadra is None:
+        raise HTTPException(status_code=404, detail="Quadra não encontrada")
+    if quadra.estabelecimento.proprietario_id != usuario.id:
+        raise HTTPException(status_code=403, detail="Essa quadra não é sua")
+    return quadra
 
-class Reserva(BaseModel):
-    horario_id: int
+
+def quadra_tem_reservas(db: Session, quadra_id: int) -> bool:
+    reserva = db.query(Reserva).join(Horario).filter(Horario.quadra_id == quadra_id).first()
+    return reserva is not None
 
 
 @app.get("/status")
-def root():
+def status():
     return {"message": "API Funcionando!"}
 
 
 # ---------------- USUÁRIOS E LOGIN ----------------
 
-@app.post("/usuarios")
-async def create_usuario(usuario: Usuario):
-    senha_hash = bcrypt.hashpw(usuario.password.encode(), bcrypt.gensalt()).decode()
-    conn = await get_db_connection()
-    await conn.execute(
-        "INSERT INTO usuario (nome, email, senha_hash, telefone, tipo_usuario) VALUES ($1, $2, $3, $4, $5)",
-        usuario.name, usuario.email, senha_hash, usuario.telefone, usuario.tipo_usuario
+@app.post("/usuarios", response_model=UsuarioSaida, status_code=201)
+def criar_usuario(dados: UsuarioEntrada, db: Session = Depends(get_db)):
+    if db.query(Usuario).filter(Usuario.email == dados.email).first():
+        raise HTTPException(status_code=400, detail="Esse e-mail já está cadastrado")
+
+    senha_hash = bcrypt.hashpw(dados.senha.encode(), bcrypt.gensalt()).decode()
+    usuario = Usuario(
+        nome=dados.nome,
+        email=dados.email,
+        senha_hash=senha_hash,
+        telefone=dados.telefone,
+        tipo_usuario=dados.tipo_usuario,
     )
-    await conn.close()
-    return {"message": "Usuário criado com sucesso!"}
+    db.add(usuario)
+    db.commit()
+    db.refresh(usuario)
+    return usuario
+
 
 @app.post("/login")
-async def login(form: OAuth2PasswordRequestForm = Depends()):
-    conn = await get_db_connection()
-    usuario = await conn.fetchrow("SELECT * FROM usuario WHERE email = $1", form.username)
-    await conn.close()
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    usuario = db.query(Usuario).filter(Usuario.email == form.username).first()
 
-    if usuario is None or not bcrypt.checkpw(form.password.encode(), usuario["senha_hash"].encode()):
+    if usuario is None or not bcrypt.checkpw(form.password.encode(), usuario.senha_hash.encode()):
         raise HTTPException(status_code=401, detail="E-mail ou senha incorretos")
 
     token = jwt.encode(
-        {"sub": str(usuario["id"]), "exp": datetime.utcnow() + timedelta(hours=8)},
-        CHAVE_SECRETA, algorithm="HS256"
+        {"sub": str(usuario.id), "exp": datetime.now(timezone.utc) + timedelta(hours=8)},
+        CHAVE_SECRETA,
+        algorithm="HS256",
     )
-    return {"access_token": token, "token_type": "bearer", "tipo_usuario": usuario["tipo_usuario"]}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "tipo_usuario": usuario.tipo_usuario,
+        "nome": usuario.nome,
+    }
 
-@app.get("/usuarios/me")
-async def meu_perfil(usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    usuario = await conn.fetchrow(
-        "SELECT id, nome, email, telefone, tipo_usuario FROM usuario WHERE id = $1", usuario_id
-    )
-    await conn.close()
-    return dict(usuario)
+
+@app.get("/usuarios/me", response_model=UsuarioSaida)
+def meu_perfil(usuario: Usuario = Depends(usuario_logado)):
+    return usuario
 
 
 # ---------------- ESTABELECIMENTOS ----------------
 
-@app.get("/estabelecimentos")
-async def listar_estabelecimentos():
-    conn = await get_db_connection()
-    estabelecimentos = await conn.fetch("SELECT * FROM estabelecimento ORDER BY nome")
-    await conn.close()
-    return [dict(e) for e in estabelecimentos]
+@app.get("/estabelecimentos", response_model=list[EstabelecimentoSaida])
+def listar_estabelecimentos(db: Session = Depends(get_db)):
+    return db.query(Estabelecimento).order_by(Estabelecimento.nome).all()
 
-@app.get("/estabelecimentos/{id}")
-async def buscar_estabelecimento(id: int):
-    conn = await get_db_connection()
-    estabelecimento = await conn.fetchrow("SELECT * FROM estabelecimento WHERE id = $1", id)
-    await conn.close()
-    if estabelecimento is None:
+
+# Atenção: essa rota precisa vir ANTES de /estabelecimentos/{id}
+@app.get("/estabelecimentos/meus", response_model=list[EstabelecimentoSaida])
+def meus_estabelecimentos(usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    return (
+        db.query(Estabelecimento)
+        .filter(Estabelecimento.proprietario_id == usuario.id)
+        .order_by(Estabelecimento.nome)
+        .all()
+    )
+
+
+@app.get("/estabelecimentos/{id}", response_model=EstabelecimentoSaida)
+def buscar_estabelecimento(id: int, db: Session = Depends(get_db)):
+    estab = db.get(Estabelecimento, id)
+    if estab is None:
         raise HTTPException(status_code=404, detail="Estabelecimento não encontrado")
-    return dict(estabelecimento)
+    return estab
 
-@app.post("/estabelecimentos")
-async def criar_estabelecimento(estab: Estabelecimento, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    await conn.execute(
-        "INSERT INTO estabelecimento (proprietario_id, nome, descricao, endereco, telefone, status) VALUES ($1, $2, $3, $4, $5, $6)",
-        usuario_id, estab.nome, estab.descricao, estab.endereco, estab.telefone, estab.status
-    )
-    await conn.close()
-    return {"message": "Estabelecimento criado com sucesso!"}
 
-@app.put("/estabelecimentos/{id}")
-async def editar_estabelecimento(id: int, estab: Estabelecimento, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    resultado = await conn.execute(
-        "UPDATE estabelecimento SET nome = $1, descricao = $2, endereco = $3, telefone = $4, status = $5 WHERE id = $6 AND proprietario_id = $7",
-        estab.nome, estab.descricao, estab.endereco, estab.telefone, estab.status, id, usuario_id
-    )
-    await conn.close()
-    if resultado == "UPDATE 0":
-        raise HTTPException(status_code=404, detail="Estabelecimento não encontrado ou não é seu")
-    return {"message": "Estabelecimento atualizado com sucesso!"}
+@app.get("/estabelecimentos/{id}/quadras", response_model=list[QuadraSaida])
+def quadras_do_estabelecimento(id: int, db: Session = Depends(get_db)):
+    return db.query(Quadra).filter(Quadra.estabelecimento_id == id).order_by(Quadra.nome).all()
+
+
+@app.post("/estabelecimentos", response_model=EstabelecimentoSaida, status_code=201)
+def criar_estabelecimento(
+    dados: EstabelecimentoEntrada,
+    usuario: Usuario = Depends(usuario_logado),
+    db: Session = Depends(get_db),
+):
+    exigir_dono(usuario)
+    estab = Estabelecimento(proprietario_id=usuario.id, **dados.model_dump())
+    db.add(estab)
+    db.commit()
+    db.refresh(estab)
+    return estab
+
+
+@app.put("/estabelecimentos/{id}", response_model=EstabelecimentoSaida)
+def editar_estabelecimento(
+    id: int,
+    dados: EstabelecimentoEntrada,
+    usuario: Usuario = Depends(usuario_logado),
+    db: Session = Depends(get_db),
+):
+    estab = buscar_estabelecimento_do_dono(db, id, usuario)
+    for campo, valor in dados.model_dump().items():
+        setattr(estab, campo, valor)
+    db.commit()
+    db.refresh(estab)
+    return estab
+
 
 @app.delete("/estabelecimentos/{id}")
-async def excluir_estabelecimento(id: int, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    resultado = await conn.execute(
-        "DELETE FROM estabelecimento WHERE id = $1 AND proprietario_id = $2", id, usuario_id
-    )
-    await conn.close()
-    if resultado == "DELETE 0":
-        raise HTTPException(status_code=404, detail="Estabelecimento não encontrado ou não é seu")
+def excluir_estabelecimento(id: int, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    estab = buscar_estabelecimento_do_dono(db, id, usuario)
+    for quadra in estab.quadras:
+        if quadra_tem_reservas(db, quadra.id):
+            raise HTTPException(status_code=400, detail="Não dá para excluir: existem reservas nas quadras")
+    db.delete(estab)
+    db.commit()
     return {"message": "Estabelecimento excluído com sucesso!"}
 
 
 # ---------------- QUADRAS ----------------
 
-@app.get("/quadras")
-async def listar_quadras(modalidade: str = ""):
-    conn = await get_db_connection()
-    quadras = await conn.fetch(
-        "SELECT * FROM quadra WHERE status = 'ativa' AND modalidade ILIKE $1 ORDER BY preco_base",
-        f"%{modalidade}%"
+@app.get("/quadras", response_model=list[QuadraSaida])
+def listar_quadras(modalidade: str = "", db: Session = Depends(get_db)):
+    return (
+        db.query(Quadra)
+        .join(Estabelecimento)
+        .filter(
+            Quadra.status == "ativa",
+            Estabelecimento.status == "ativo",
+            Quadra.modalidade.ilike(f"%{modalidade}%"),
+        )
+        .order_by(Quadra.preco_base)
+        .all()
     )
-    await conn.close()
-    return [dict(q) for q in quadras]
 
-@app.get("/quadras/{id}")
-async def buscar_quadra(id: int):
-    conn = await get_db_connection()
-    quadra = await conn.fetchrow("SELECT * FROM quadra WHERE id = $1", id)
-    await conn.close()
+
+@app.get("/quadras/{id}", response_model=QuadraSaida)
+def buscar_quadra(id: int, db: Session = Depends(get_db)):
+    quadra = db.get(Quadra, id)
     if quadra is None:
         raise HTTPException(status_code=404, detail="Quadra não encontrada")
-    return dict(quadra)
+    return quadra
 
-@app.post("/quadras")
-async def criar_quadra(quadra: Quadra, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    await conn.execute(
-        "INSERT INTO quadra (estabelecimento_id, nome, modalidade, descricao, capacidade, preco_base, status) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        quadra.estabelecimento_id, quadra.nome, quadra.modalidade, quadra.descricao,
-        quadra.capacidade, quadra.preco_base, quadra.status
-    )
-    await conn.close()
-    return {"message": "Quadra criada com sucesso!"}
 
-@app.put("/quadras/{id}")
-async def editar_quadra(id: int, quadra: Quadra, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    resultado = await conn.execute(
-        "UPDATE quadra SET nome = $1, modalidade = $2, descricao = $3, capacidade = $4, preco_base = $5, status = $6 WHERE id = $7",
-        quadra.nome, quadra.modalidade, quadra.descricao, quadra.capacidade,
-        quadra.preco_base, quadra.status, id
-    )
-    await conn.close()
-    if resultado == "UPDATE 0":
-        raise HTTPException(status_code=404, detail="Quadra não encontrada")
-    return {"message": "Quadra atualizada com sucesso!"}
+@app.post("/quadras", response_model=QuadraSaida, status_code=201)
+def criar_quadra(dados: QuadraEntrada, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    buscar_estabelecimento_do_dono(db, dados.estabelecimento_id, usuario)
+    quadra = Quadra(**dados.model_dump())
+    db.add(quadra)
+    db.commit()
+    db.refresh(quadra)
+    return quadra
+
+
+@app.put("/quadras/{id}", response_model=QuadraSaida)
+def editar_quadra(id: int, dados: QuadraEntrada, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    quadra = buscar_quadra_do_dono(db, id, usuario)
+    # O estabelecimento da quadra não muda na edição
+    for campo, valor in dados.model_dump(exclude={"estabelecimento_id"}).items():
+        setattr(quadra, campo, valor)
+    db.commit()
+    db.refresh(quadra)
+    return quadra
+
 
 @app.delete("/quadras/{id}")
-async def excluir_quadra(id: int, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    resultado = await conn.execute("DELETE FROM quadra WHERE id = $1", id)
-    await conn.close()
-    if resultado == "DELETE 0":
-        raise HTTPException(status_code=404, detail="Quadra não encontrada")
+def excluir_quadra(id: int, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    quadra = buscar_quadra_do_dono(db, id, usuario)
+    if quadra_tem_reservas(db, quadra.id):
+        raise HTTPException(status_code=400, detail="Não dá para excluir: existem reservas nessa quadra")
+    db.delete(quadra)
+    db.commit()
     return {"message": "Quadra excluída com sucesso!"}
 
 
 # ---------------- AGENDA E HORÁRIOS ----------------
 
 @app.post("/quadras/{id}/regras-horario")
-async def criar_regra(id: int, regra: RegraHorario, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    await conn.execute(
-        "INSERT INTO regrahorario (quadra_id, dia_semana, hora_inicio, hora_fim, duracao_minutos, intervalo_minutos, valor) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        id, regra.dia_semana, regra.hora_inicio, regra.hora_fim,
-        regra.duracao_minutos, regra.intervalo_minutos, regra.valor
-    )
+def criar_regra(id: int, dados: RegraEntrada, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    quadra = buscar_quadra_do_dono(db, id, usuario)
 
+    regra = RegraHorario(quadra_id=quadra.id, **dados.model_dump())
+    db.add(regra)
+
+    # Horários que já existem (para não duplicar se a regra for criada de novo)
+    existentes = {(h.data, h.hora_inicio) for h in quadra.horarios}
+
+    # Gera os horários dos próximos 30 dias no dia da semana escolhido
     criados = 0
     for i in range(31):
         dia = date.today() + timedelta(days=i)
-        if dia.weekday() != regra.dia_semana: 
+        if dia.weekday() != dados.dia_semana:
             continue
 
-        inicio = datetime.combine(dia, regra.hora_inicio)
-        fim_do_dia = datetime.combine(dia, regra.hora_fim)
-        if fim_do_dia <= inicio: 
+        inicio = datetime.combine(dia, dados.hora_inicio)
+        fim_do_dia = datetime.combine(dia, dados.hora_fim)
+        if fim_do_dia <= inicio:  # passou da meia-noite
             fim_do_dia += timedelta(days=1)
 
-        while inicio + timedelta(minutes=regra.duracao_minutos) <= fim_do_dia:
-            fim = inicio + timedelta(minutes=regra.duracao_minutos)
-            if inicio > datetime.now(): 
-                await conn.execute(
-                    "INSERT INTO horario (quadra_id, data, hora_inicio, hora_fim, valor, status) VALUES ($1, $2, $3, $4, $5, 'disponivel')",
-                    id, inicio.date(), inicio.time(), fim.time(), regra.valor
-                )
+        while inicio + timedelta(minutes=dados.duracao_minutos) <= fim_do_dia:
+            fim = inicio + timedelta(minutes=dados.duracao_minutos)
+            if inicio > datetime.now() and (inicio.date(), inicio.time()) not in existentes:
+                db.add(Horario(
+                    quadra_id=quadra.id,
+                    data=inicio.date(),
+                    hora_inicio=inicio.time(),
+                    hora_fim=fim.time(),
+                    valor=dados.valor,
+                    status="disponivel",
+                ))
                 criados += 1
-            inicio = fim + timedelta(minutes=regra.intervalo_minutos)
+            inicio = fim + timedelta(minutes=dados.intervalo_minutos)
 
-    await conn.close()
+    db.commit()
     return {"message": f"Regra criada e {criados} horários gerados!"}
 
-@app.get("/quadras/{id}/regras-horario")
-async def listar_regras(id: int):
-    conn = await get_db_connection()
-    regras = await conn.fetch("SELECT * FROM regrahorario WHERE quadra_id = $1 ORDER BY dia_semana", id)
-    await conn.close()
-    return [dict(r) for r in regras]
 
-@app.get("/quadras/{id}/horarios")
-async def consultar_horarios(id: int):
-    conn = await get_db_connection()
-    horarios = await conn.fetch(
-        "SELECT * FROM horario WHERE quadra_id = $1 AND data >= CURRENT_DATE ORDER BY data, hora_inicio", id
+@app.get("/quadras/{id}/regras-horario", response_model=list[RegraSaida])
+def listar_regras(id: int, db: Session = Depends(get_db)):
+    return db.query(RegraHorario).filter(RegraHorario.quadra_id == id).order_by(RegraHorario.dia_semana).all()
+
+
+@app.get("/quadras/{id}/horarios", response_model=list[HorarioSaida])
+def consultar_horarios(id: int, db: Session = Depends(get_db)):
+    return (
+        db.query(Horario)
+        .filter(Horario.quadra_id == id, Horario.data >= date.today())
+        .order_by(Horario.data, Horario.hora_inicio)
+        .all()
     )
-    await conn.close()
-    return [dict(h) for h in horarios]
+
+
+@app.get("/horarios/{id}", response_model=HorarioSaida)
+def buscar_horario(id: int, db: Session = Depends(get_db)):
+    horario = db.get(Horario, id)
+    if horario is None:
+        raise HTTPException(status_code=404, detail="Horário não encontrado")
+    return horario
+
 
 @app.patch("/horarios/{id}/bloquear")
-async def bloquear_horario(id: int, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    resultado = await conn.execute(
-        "UPDATE horario SET status = 'bloqueado' WHERE id = $1 AND status = 'disponivel'", id
-    )
-    await conn.close()
-    if resultado == "UPDATE 0":
-        raise HTTPException(status_code=400, detail="Horário não encontrado ou não está disponível")
+def bloquear_horario(id: int, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    horario = db.get(Horario, id)
+    if horario is None:
+        raise HTTPException(status_code=404, detail="Horário não encontrado")
+    buscar_quadra_do_dono(db, horario.quadra_id, usuario)
+    if horario.status != "disponivel":
+        raise HTTPException(status_code=400, detail="Só dá para bloquear horários disponíveis")
+    horario.status = "bloqueado"
+    db.commit()
     return {"message": "Horário bloqueado!"}
+
+
+@app.patch("/horarios/{id}/liberar")
+def liberar_horario(id: int, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    horario = db.get(Horario, id)
+    if horario is None:
+        raise HTTPException(status_code=404, detail="Horário não encontrado")
+    buscar_quadra_do_dono(db, horario.quadra_id, usuario)
+    if horario.status != "bloqueado":
+        raise HTTPException(status_code=400, detail="Só dá para liberar horários bloqueados")
+    horario.status = "disponivel"
+    db.commit()
+    return {"message": "Horário liberado!"}
 
 
 # ---------------- RESERVAS ----------------
 
-@app.post("/reservas")
-async def criar_reserva(reserva: Reserva, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    valor = await conn.fetchval(
-        "UPDATE horario SET status = 'reservado' WHERE id = $1 AND status = 'disponivel' AND (data + hora_inicio) > NOW() RETURNING valor",
-        reserva.horario_id
-    )
+@app.post("/reservas", response_model=ReservaSaida, status_code=201)
+def criar_reserva(dados: ReservaEntrada, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    # with_for_update trava a linha: duas pessoas não reservam o mesmo horário ao mesmo tempo
+    horario = db.query(Horario).filter(Horario.id == dados.horario_id).with_for_update().first()
 
-    if valor is None:
-        await conn.close()
+    if (
+        horario is None
+        or horario.status != "disponivel"
+        or datetime.combine(horario.data, horario.hora_inicio) <= datetime.now()
+    ):
         raise HTTPException(status_code=400, detail="Horário indisponível")
 
-    await conn.execute(
-        "INSERT INTO reserva (usuario_id, horario_id, valor, status) VALUES ($1, $2, $3, 'confirmada')",
-        usuario_id, reserva.horario_id, valor
+    horario.status = "reservado"
+    reserva = Reserva(usuario_id=usuario.id, horario_id=horario.id, valor=horario.valor, status="confirmada")
+    db.add(reserva)
+    db.commit()
+    db.refresh(reserva)
+    return reserva
+
+
+@app.get("/reservas/minhas", response_model=list[ReservaSaida])
+def minhas_reservas(usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    return (
+        db.query(Reserva)
+        .join(Horario)
+        .filter(Reserva.usuario_id == usuario.id)
+        .order_by(Horario.data.desc(), Horario.hora_inicio.desc())
+        .all()
     )
 
-    await conn.close()
-    return {"message": "Reserva confirmada!", "valor": valor}
-
-@app.get("/reservas/minhas")
-async def minhas_reservas(usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    reservas = await conn.fetch(
-        """SELECT reserva.*, horario.data, horario.hora_inicio, horario.hora_fim
-           FROM reserva JOIN horario ON horario.id = reserva.horario_id
-           WHERE reserva.usuario_id = $1
-           ORDER BY horario.data DESC""",
-        usuario_id
-    )
-    await conn.close()
-    return [dict(r) for r in reservas]
 
 @app.patch("/reservas/{id}/cancelar")
-async def cancelar_reserva(id: int, usuario_id: int = Depends(usuario_logado)):
-    conn = await get_db_connection()
-    reserva = await conn.fetchrow(
-        """SELECT reserva.*, horario.data, horario.hora_inicio
-           FROM reserva JOIN horario ON horario.id = reserva.horario_id
-           WHERE reserva.id = $1 AND reserva.usuario_id = $2 AND reserva.status = 'confirmada'""",
-        id, usuario_id
+def cancelar_reserva(id: int, usuario: Usuario = Depends(usuario_logado), db: Session = Depends(get_db)):
+    reserva = (
+        db.query(Reserva)
+        .filter(Reserva.id == id, Reserva.usuario_id == usuario.id, Reserva.status == "confirmada")
+        .first()
     )
     if reserva is None:
-        await conn.close()
         raise HTTPException(status_code=404, detail="Reserva não encontrada")
 
-    inicio = datetime.combine(reserva["data"], reserva["hora_inicio"])
+    inicio = datetime.combine(reserva.horario.data, reserva.horario.hora_inicio)
     if datetime.now() > inicio - timedelta(hours=2):
-        await conn.close()
         raise HTTPException(status_code=400, detail="Cancelamento permitido só até 2 horas antes")
 
-    await conn.execute(
-        "UPDATE reserva SET status = 'cancelada', data_cancelamento = NOW() WHERE id = $1", id
-    )
-    await conn.execute(
-        "UPDATE horario SET status = 'disponivel' WHERE id = $1", reserva["horario_id"]
-    )
-    await conn.close()
+    reserva.status = "cancelada"
+    reserva.data_cancelamento = datetime.now()
+    reserva.horario.status = "disponivel"
+    db.commit()
     return {"message": "Reserva cancelada com sucesso!"}

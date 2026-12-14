@@ -66,3 +66,27 @@ Protótipos desenvolvidos
 
 Trabalho Final – Entrega 1: Protótipo
 Ano: 2026
+
+
+---
+
+## Como rodar o projeto
+
+### 1. Banco de dados (PostgreSQL)
+Crie um banco vazio chamado `sistema-de-aluguel-de-quadras-esportivas` (usuario `postgres`, senha `admin`; para mudar, edite `database.py`).
+As tabelas sao criadas sozinhas pela API (SQLAlchemy). Se voce criou as tabelas antigas com o `db.sql` anterior, apague-as (ou recrie o banco), porque as colunas mudaram.
+
+### 2. API (FastAPI + SQLAlchemy)
+```
+uv sync
+uv run fastapi dev main.py
+```
+Documentacao automatica em http://localhost:8000/docs
+
+### 3. Front (React)
+```
+cd Interface
+npm install
+npm run dev
+```
+Abra http://localhost:5173

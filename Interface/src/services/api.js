@@ -2,7 +2,8 @@
 import axios from "axios";
 
 const api = axios.create({
-  baseURL: "http://localhost:8000", // endereço da API (FastAPI)
+  // Endereço da API (FastAPI). Vem da variável VITE_API_URL; se não existir, usa o local.
+  baseURL: import.meta.env.VITE_API_URL || "http://localhost:8000",
 });
 
 // Antes de cada requisição, coloca o token (se o usuário estiver logado)

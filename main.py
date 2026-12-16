@@ -24,19 +24,42 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 
-# Permite que o frontend React (Vite) acesse a API
+# Endereços do front-end que podem acessar a API.
+# Em produção, defina FRONTEND_URL com o endereço do site (pode separar vários por vírgula).
+origens = ["http://localhost:5173", "http://127.0.0.1:5173"]
+for endereco in os.getenv("FRONTEND_URL", "").split(","):
+    endereco = endereco.strip().rstrip("/")
+    if endereco:
+        origens.append(endereco)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=origens,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-CHAVE_SECRETA = os.getenv("CHAVE_SECRETA", "minha-chave-do-quadrafacil-troque-depois")
+CHAVE_SECRETA = os.getenv("CHAVE_SECRETA")
+if not CHAVE_SECRETA:
+    raise RuntimeError("A variável de ambiente CHAVE_SECRETA não foi configurada (veja o .env.example).")
 oauth2 = OAuth2PasswordBearer(tokenUrl="/login")
 
 
 # ---------------- FUNÇÕES DE AJUDA ----------------
+
+# Servidores na nuvem funcionam em UTC. Como os horários das quadras são no horário
+# de Brasília (UTC-3, sem horário de verão), usamos estas funções no lugar de
+# datetime.now() e date.today().
+FUSO_BRASIL = timezone(timedelta(hours=-3))
+
+
+def agora() -> datetime:
+    return datetime.now(FUSO_BRASIL).replace(tzinfo=None)
+
+
+def hoje() -> date:
+    return agora().date()
+
 
 # Lê o token e devolve o usuário logado (usado nas rotas protegidas)
 def usuario_logado(token: str = Depends(oauth2), db: Session = Depends(get_db)) -> Usuario:
@@ -109,7 +132,11 @@ def criar_usuario(dados: UsuarioEntrada, db: Session = Depends(get_db)):
 def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     usuario = db.query(Usuario).filter(Usuario.email == form.username).first()
 
-    if usuario is None or not bcrypt.checkpw(form.password.encode(), usuario.senha_hash.encode()):
+    senha_ok = False
+    if usuario is not None and len(form.password.encode()) <= 72:
+        senha_ok = bcrypt.checkpw(form.password.encode(), usuario.senha_hash.encode())
+
+    if not senha_ok:
         raise HTTPException(status_code=401, detail="E-mail ou senha incorretos")
 
     token = jwt.encode(
@@ -272,7 +299,7 @@ def criar_regra(id: int, dados: RegraEntrada, usuario: Usuario = Depends(usuario
     # Gera os horários dos próximos 30 dias no dia da semana escolhido
     criados = 0
     for i in range(31):
-        dia = date.today() + timedelta(days=i)
+        dia = hoje() + timedelta(days=i)
         if dia.weekday() != dados.dia_semana:
             continue
 
@@ -283,7 +310,7 @@ def criar_regra(id: int, dados: RegraEntrada, usuario: Usuario = Depends(usuario
 
         while inicio + timedelta(minutes=dados.duracao_minutos) <= fim_do_dia:
             fim = inicio + timedelta(minutes=dados.duracao_minutos)
-            if inicio > datetime.now() and (inicio.date(), inicio.time()) not in existentes:
+            if inicio > agora() and (inicio.date(), inicio.time()) not in existentes:
                 db.add(Horario(
                     quadra_id=quadra.id,
                     data=inicio.date(),
@@ -308,7 +335,7 @@ def listar_regras(id: int, db: Session = Depends(get_db)):
 def consultar_horarios(id: int, db: Session = Depends(get_db)):
     return (
         db.query(Horario)
-        .filter(Horario.quadra_id == id, Horario.data >= date.today())
+        .filter(Horario.quadra_id == id, Horario.data >= hoje())
         .order_by(Horario.data, Horario.hora_inicio)
         .all()
     )
@@ -358,7 +385,7 @@ def criar_reserva(dados: ReservaEntrada, usuario: Usuario = Depends(usuario_loga
     if (
         horario is None
         or horario.status != "disponivel"
-        or datetime.combine(horario.data, horario.hora_inicio) <= datetime.now()
+        or datetime.combine(horario.data, horario.hora_inicio) <= agora()
     ):
         raise HTTPException(status_code=400, detail="Horário indisponível")
 
@@ -392,11 +419,11 @@ def cancelar_reserva(id: int, usuario: Usuario = Depends(usuario_logado), db: Se
         raise HTTPException(status_code=404, detail="Reserva não encontrada")
 
     inicio = datetime.combine(reserva.horario.data, reserva.horario.hora_inicio)
-    if datetime.now() > inicio - timedelta(hours=2):
+    if agora() > inicio - timedelta(hours=2):
         raise HTTPException(status_code=400, detail="Cancelamento permitido só até 2 horas antes")
 
     reserva.status = "cancelada"
-    reserva.data_cancelamento = datetime.now()
+    reserva.data_cancelamento = agora()
     reserva.horario.status = "disponivel"
     db.commit()
     return {"message": "Reserva cancelada com sucesso!"}

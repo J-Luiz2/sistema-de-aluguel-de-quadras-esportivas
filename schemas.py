@@ -2,7 +2,7 @@
 from datetime import date, datetime, time
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 # Os schemas "Out" leem direto dos objetos do banco (ORM)
@@ -17,6 +17,14 @@ class UsuarioEntrada(BaseModel):
     senha: str = Field(min_length=6)
     telefone: str = Field(max_length=20)
     tipo_usuario: Literal["cliente", "dono"] = "cliente"
+
+    # O bcrypt só aceita senhas de até 72 bytes
+    @field_validator("senha")
+    @classmethod
+    def senha_nao_muito_longa(cls, senha):
+        if len(senha.encode()) > 72:
+            raise ValueError("A senha pode ter no máximo 72 caracteres")
+        return senha
 
 
 class UsuarioSaida(Saida):

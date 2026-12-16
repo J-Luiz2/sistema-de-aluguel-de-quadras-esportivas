@@ -70,18 +70,22 @@ Ano: 2026
 
 ---
 
-## Como rodar o projeto
+## Como rodar o projeto (na sua máquina)
 
 ### 1. Banco de dados (PostgreSQL)
-Crie um banco vazio chamado `sistema-de-aluguel-de-quadras-esportivas` (usuario `postgres`, senha `admin`; para mudar, edite `database.py`).
-As tabelas sao criadas sozinhas pela API (SQLAlchemy). Se voce criou as tabelas antigas com o `db.sql` anterior, apague-as (ou recrie o banco), porque as colunas mudaram.
+Crie um banco vazio chamado `sistema-de-aluguel-de-quadras-esportivas`.
+As tabelas são criadas sozinhas pela API (SQLAlchemy) quando ela inicia.
 
-### 2. API (FastAPI + SQLAlchemy)
+### 2. API (FastAPI)
+```
+cp .env.example .env      # no Windows: copy .env.example .env
+```
+Abra o `.env` e confira `DATABASE_URL` (usuário/senha do seu Postgres) e `CHAVE_SECRETA`. Depois:
 ```
 uv sync
 uv run fastapi dev main.py
 ```
-Documentacao automatica em http://localhost:8000/docs
+Documentação automática em http://localhost:8000/docs
 
 ### 3. Front (React)
 ```
@@ -89,4 +93,52 @@ cd Interface
 npm install
 npm run dev
 ```
-Abra http://localhost:5173
+Abra http://localhost:5173 (se a API não estiver em localhost:8000, copie `Interface/.env.example` para `Interface/.env` e ajuste).
+
+---
+
+## Deploy (colocar no ar)
+
+Ordem: **banco → API → front → voltar na API para liberar o site (CORS)**.
+Exemplo com Render (banco + API) e Vercel (front); outros serviços seguem a mesma lógica.
+
+### 1. Banco
+Crie um PostgreSQL (Render, Neon, Supabase...) e copie a **URL de conexão** do banco.
+
+### 2. API
+Crie um *Web Service* apontando para este repositório (pasta raiz) e configure:
+
+| Campo | Valor |
+|---|---|
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
+| Python | 3.11 ou mais novo |
+
+Variáveis de ambiente do serviço:
+
+| Variável | Valor |
+|---|---|
+| `DATABASE_URL` | URL de conexão do banco |
+| `CHAVE_SECRETA` | texto longo e aleatório |
+| `FRONTEND_URL` | endereço do site (preencha no passo 4) |
+
+Teste abrindo `https://SUA-API/status` (deve mostrar "API Funcionando!") e `https://SUA-API/docs`.
+
+### 3. Front
+Crie um projeto na Vercel (ou Netlify) apontando para a pasta `Interface`:
+
+| Campo | Valor |
+|---|---|
+| Framework | Vite |
+| Build command | `npm run build` |
+| Output directory | `dist` |
+| Variável `VITE_API_URL` | endereço da API do passo 2 (sem `/` no final) |
+
+### 4. Liberar o site na API
+Volte na API e preencha `FRONTEND_URL` com o endereço do front (ex.: `https://quadrafacil.vercel.app`). Salve e espere o redeploy.
+Sem isso o navegador bloqueia as chamadas (erro de CORS).
+
+### Observações
+- Se mudar as dependências do Python, gere o `requirements.txt` de novo: `uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`
+- Nunca suba o arquivo `.env` para o GitHub (já está no `.gitignore`).
+- Planos gratuitos "dormem" depois de alguns minutos parados: abra a API uns 2 minutos antes da apresentação.
